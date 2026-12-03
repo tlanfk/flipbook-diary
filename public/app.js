@@ -16,6 +16,21 @@
 
   /** 일기 글들 (맨 앞이 가장 최근) */
   let entries = [];
+  // 간격을 표시하는 span에도 원래 공백·줄바꿈을 그대로 둔다.
+  function paragraphParts(text) {
+    const parts = [];
+    let start = 0;
+    for (const match of text.matchAll(/\s+/g)) {
+      if (!match[0].includes('\n')) continue;
+      // 간격은 줄바꿈만. 줄바꿈 앞뒤 빈칸은 글로 남겨 커서가 그 뒤에 설 수 있게 한다
+      const s = match.index + match[0].indexOf('\n');
+      const e = match.index + match[0].lastIndexOf('\n') + 1;
+      parts.push([text.slice(start, s), text.slice(s, e)]);
+      start = e;
+    }
+    parts.push([text.slice(start), '']);
+    return parts;
+  }
   /** slices[e] = e번째 일기를 쪽 크기로 나눈 글. 이어 붙이면 원래 글과 똑같다 */
   let slices = [];
   /** 쪽마다 { entry: 일기 번호(-1 = 짝 맞춤 빈 쪽), start: 일기 글에서 이 쪽이 시작하는 자리, text } */
@@ -71,8 +86,73 @@
   // ---------- 쪽에 글이 다 들어가는지 재기 ----------
   const measure = el('div', 'page measure');
   const measureInner = el('div', 'inner');
-  const measureText = el('textarea', 'text');
-  measureInner.append(measureText, el('div', 'num'));
+  // 문단 하나 = 블록 칸 하나. 문단 뒤의 줄바꿈·빈칸은 화면 글자로 두지 않고 칸의 data-sep 에 적어 두며, 엔터를 두 번 친 빈 줄은 좁은 간격으로 그린다(style.css .blank).
+  // (간격을 글자로 두면 한글 조합 중에 브라우저가 글자를 엉뚱한 칸에 넣는다)
+  // tail: 글 끝 줄바꿈을 빈 줄로 그린다(일기의 마지막 쪽, 엔터 뒤 커서가 들어갈 줄).
+  // 아니면(다음 쪽으로 이어지는 쪽) 쪽 끝 줄바꿈 하나는 빈 줄로 그리지 않고 마지막 칸에 적어만 둔다
+  function paragraphs(container, text, hits = [], tail = true) {
+    let trailing = '';
+    if (!tail && text.endsWith('\n')) {
+      trailing = '\n';
+      text = text.slice(0, -1);
+    }
+    let offset = 0;
+    const nodes = paragraphParts(text).flatMap(([body, gap]) => {
+      // 줄바꿈이 여러 개면(엔터 두 번 이상) 줄바꿈마다 빈 줄 칸을 하나씩 둔다
+      const seps = gap.split(/(?<=\n)/);
+      if (seps.length > 1 && !seps[seps.length - 1].includes('\n')) seps[seps.length - 2] += seps.pop();
+      const blanks = seps.slice(1).map((sep) => {
+        const blank = el('div', 'words blank');
+        blank.dataset.sep = sep;
+        blank.append(el('br'));
+        return blank;
+      });
+      const block = el('div', 'words');
+      block.dataset.sep = seps[0];
+      let pos = 0;
+      for (const [start, end] of hits) {
+        const a = Math.max(0, start-offset), b = Math.min(body.length, end-offset);
+        if (b > a) {
+          block.append(body.slice(pos,a), el('mark','',body.slice(a,b)));
+          pos = b;
+        }
+      }
+      if (body.slice(pos)) block.append(body.slice(pos));
+      if (!body) block.append(el('br')); // 빈 문단에도 커서가 들어갈 줄이 있게
+      offset += body.length + gap.length;
+      return [block, ...blanks];
+    });
+    if (trailing) nodes[nodes.length - 1].dataset.sep += trailing;
+    // 같은 모양이면 그대로 둔다 (커서와 한글 조합이 깨지지 않게)
+    if (!hits.length && container.childNodes.length === nodes.length &&
+        nodes.every((n, k) => container.childNodes[k].outerHTML === n.outerHTML)) return;
+    container.replaceChildren(...nodes);
+  }
+  /** 글 칸의 글 (칸 글자 + 칸마다 적어 둔 줄바꿈·빈칸) */
+  function plainText(c) {
+    let s = '';
+    for (const n of c.childNodes) s += n.textContent + ((n.dataset && n.dataset.sep) || '');
+    return s;
+  }
+  /** 글 칸 c 안의 DOM 자리(node, off)가 글에서 몇 번째 글자인지 */
+  function textOffset(c, node, off) {
+    let n = 0;
+    const kids = [...c.childNodes];
+    for (let k = 0; k < kids.length; k += 1) {
+      const ch = kids[k];
+      if (node === c && k === off) return n;
+      if (ch === node || ch.contains(node)) {
+        const r = document.createRange();
+        r.selectNodeContents(ch);
+        r.setEnd(node, off);
+        return n + r.toString().length;
+      }
+      n += ch.textContent.length + ((ch.dataset && ch.dataset.sep) || '').length;
+    }
+    return n;
+  }
+  const measureProse = el('div', 'text prose');
+  measureInner.append(measureProse, el('div', 'num'));
   measure.append(measureInner);
   document.body.append(measure);
 
@@ -103,13 +183,13 @@
     render(pickPage());
   }
 
-  // 쪽 끝의 줄바꿈·빈칸은 자리를 차지하지 않는 것으로 친다 (문단 끝 빈 줄 때문에 마지막 낱말이 다음 쪽으로 밀리지 않게)
-  const fits = (text) => {
-    measureText.value = text.trimEnd();
-    return measureText.scrollHeight <= measureText.clientHeight;
+  // 실제 쪽과 똑같이 그려서 잰다. tail: 일기의 마지막 쪽처럼 끝 줄바꿈을 빈 줄로 그림 (아닌 쪽은 끝 빈칸·줄바꿈이 자리를 차지하지 않는다)
+  const fits = (text, tail = false) => {
+    paragraphs(measureProse, text, [], tail);
+    return measureProse.scrollHeight <= measureProse.clientHeight;
   };
 
-  /** 넘치는 글을 [이 쪽에 들어갈 글, 나머지] 로 나눈다. 낱말 단위, 낱말 하나가 너무 길면 글자 단위 */
+  /** 넘치는 글을 [이 쪽에 들어갈 글, 나머지] 로 나눈다. 줄을 낱말 중간에서도 바꾸므로 쪽도 글자 단위로 끝까지 채운다 */
   function split(text) {
     const maxFit = (units) => {
       let lo = 0;
@@ -121,11 +201,12 @@
       }
       return lo;
     };
-    let units = text.match(/\S+\s*|\s+/g) || [];
-    let n = maxFit(units);
-    if (n === 0) {
-      units = Array.from(text);
-      n = Math.max(1, maxFit(units));
+    const units = Array.from(text);
+    let n = Math.max(1, maxFit(units));
+    // 쪽 끝 빈칸과 줄바꿈 하나는 이 쪽에 남긴다 (다음 쪽이 빈칸·문단 나눔으로 시작하지 않게). 더 있는 빈 줄은 다음 쪽 위에 보인다
+    if (units[n - 1] !== '\n') {
+      while (n < units.length && /[^\S\n]/.test(units[n])) n += 1;
+      if (units[n] === '\n') n += 1;
     }
     return [units.slice(0, n).join(''), units.slice(n).join('')];
   }
@@ -134,7 +215,7 @@
   function paginate(text) {
     const parts = [];
     let rest = text;
-    while (!fits(rest)) {
+    while (!fits(rest, true)) {
       const [keep, next] = split(rest);
       parts.push(keep);
       rest = next;
@@ -142,6 +223,9 @@
     parts.push(rest);
     return parts;
   }
+
+  /** k 쪽이 그 일기의 마지막 쪽인지 */
+  const isEntryEnd = (k) => !layout[k + 1] || layout[k + 1].entry !== layout[k].entry;
 
   function buildLayout() {
     layout = [];
@@ -167,9 +251,13 @@
       const writable = editing && p.entry >= 0;
       const page = el('div', 'page');
       const inner = el('div', 'inner');
-      const ta = el('textarea', 'text');
-      ta.value = p.text;
-      ta.readOnly = !writable;
+      const ta = el('div', 'text prose');
+      paragraphs(ta, p.text, [], isEntryEnd(i));
+      ta.contentEditable = writable ? 'plaintext-only' : 'false';
+      if (writable) {
+        ta.setAttribute('role', 'textbox');
+        ta.setAttribute('aria-multiline', 'true');
+      }
       ta.tabIndex = writable ? 0 : -1;
       ta.spellcheck = false;
       ta.setAttribute('aria-label', `${i + 1}쪽`);
@@ -177,12 +265,57 @@
         if (!e.isComposing) onEdit(i);
         else dirty = true;
       });
+      // 한글 조합만 브라우저에 맡기고, 나머지 입력(글자·엔터·지우기·붙여넣기)은 글을 직접 고친 뒤 다시 그린다
+      function editText(range, data, type = '') {
+        const text = plainText(ta);
+        let a = textOffset(ta, range.startContainer, range.startOffset);
+        let b = textOffset(ta, range.endContainer, range.endOffset);
+        // 쪽 맨 앞에서 백스페이스·쪽 맨 끝에서 Delete: 같은 일기의 앞·뒤 쪽 글자를 지운다
+        const back = a === 0 && b === 0 && /^delete\w*Backward/.test(type) && layout[i - 1] && layout[i - 1].entry === layout[i].entry;
+        const fwd = a === text.length && b === text.length && /^delete\w*Forward/.test(type) && !isEntryEnd(i);
+        if (back || fwd) {
+          const k = back ? i - 1 : i + 1;
+          const chars = Array.from(plainText(areas[k]));
+          if (back) chars.pop(); else chars.shift();
+          paragraphs(areas[k], chars.join(''), [], isEntryEnd(k));
+          focusAt(i, a);
+          onEdit(i);
+          return;
+        }
+        // 브라우저가 지울 자리를 안 알려 주면(빈 문단·문단 맨 앞) 한 글자를 지운다
+        if (a === b && type.startsWith('deleteContentBackward')) a = Math.max(0, a - 1);
+        if (a === b && type.startsWith('deleteContentForward')) b = Math.min(text.length, b + 1);
+        paragraphs(ta, text.slice(0, a) + data + text.slice(b));
+        focusAt(i, a + data.length);
+        onEdit(i);
+      }
+      ta.addEventListener('beforeinput', (e) => {
+        if (e.isComposing || e.inputType === 'insertCompositionText') return;
+        const selection = window.getSelection();
+        if (!selection.rangeCount) return;
+        e.preventDefault();
+        const t = e.inputType;
+        let data;
+        if (t === 'insertParagraph' || t === 'insertLineBreak') data = '\n';
+        else if (t.startsWith('delete')) data = '';
+        else if (t.startsWith('insert')) data = e.data != null ? e.data : (e.dataTransfer ? e.dataTransfer.getData('text/plain') : '');
+        else return; // 되돌리기 등은 쓰지 않는다
+        editText(e.getTargetRanges()[0] || selection.getRangeAt(0), data.replace(/\r\n?/g, '\n'), t);
+      });
+      ta.addEventListener('paste', (e) => {
+        e.preventDefault();
+        const selection = window.getSelection();
+        if (selection.rangeCount) editText(selection.getRangeAt(0), e.clipboardData.getData('text/plain').replace(/\r\n?/g, '\n'));
+      });
       ta.addEventListener('compositionstart', () => {
         composing = true;
         clearHit(); // 글이 바뀌면 표시 자리가 어긋나므로 없앤다
       });
       ta.addEventListener('compositionend', () => {
         composing = false;
+        // 띄어쓰기 없이 계속 치면 다음 글자 조합이 곧바로 시작되어 아래 setTimeout 이 건너뛰어진다.
+        // 쪽이 넘쳤으면 지금 바로 다시 채워 넘친 글과 커서를 다음 쪽으로 옮긴다
+        if (ta.scrollHeight > ta.clientHeight) { onEdit(i); return; }
         setTimeout(() => { if (!composing && document.activeElement === ta) onEdit(i); });
       });
       // 넘친 줄을 보이려고 글 칸이 스스로 위로 밀리지 않게 (넘친 글은 곧 다음 쪽으로 옮긴다)
@@ -231,15 +364,11 @@
     const from = Math.max(0, p.start - L + 1);
     const to = p.start + p.text.length;
     const lower = entries[p.entry].slice(from, to + L - 1).toLowerCase();
-    const parts = [];
-    let last = 0;
-    for (let k = lower.indexOf(word); k >= 0 && from + k < to; k = lower.indexOf(word, k + L)) {
-      const s = Math.max(from + k, p.start) - p.start;
-      const e = Math.min(from + k + L, to) - p.start;
-      parts.push(p.text.slice(last, s), el('mark', '', p.text.slice(s, e)));
-      last = e;
+    const hits = [];
+    for (let k = lower.indexOf(word); k >= 0 && from+k < to; k = lower.indexOf(word,k+L)) {
+      hits.push([Math.max(0,from+k-p.start), Math.min(p.text.length,from+k+L-p.start)]);
     }
-    if (parts.length) hl.append(...parts, p.text.slice(last));
+    if (hits.length) paragraphs(hl, p.text, hits, isEntryEnd(i));
   }
 
   /** 보이는 쪽과 바로 앞뒤 쪽(넘기는 동안 보이는 쪽)만 칠하고, 그 밖에 칠해 둔 쪽은 지운다. 쪽을 넘길 때마다 다시 한다 */
@@ -279,8 +408,13 @@
     let caret = 0;
     layout.forEach((p, k) => {
       if (p.entry !== entry) return;
-      if (k === i) caret = text.length + areas[k].selectionStart;
-      text += areas[k].value;
+      const pageText = plainText(areas[k]);
+      if (k === i) {
+        const selection = window.getSelection();
+        caret = text.length + (selection.focusNode && areas[k].contains(selection.focusNode)
+          ? textOffset(areas[k], selection.focusNode, selection.focusOffset) : pageText.length);
+      }
+      text += pageText;
     });
     entries[entry] = text;
 
@@ -288,15 +422,16 @@
     slices[entry] = paginate(text);
     buildLayout();
 
-    // 글쓰던 자리가 든 쪽: 그 일기에서 끝이 caret 이상인 첫 쪽
-    const q = layout.findIndex((p) => p.entry === entry && caret <= p.start + p.text.length);
+    // 글쓰던 자리가 든 쪽: 그 일기에서 끝이 caret 이상인 첫 쪽 (쪽 끝의 안 보이는 줄바꿈 뒤라면 다음 쪽 맨 앞)
+    const q = layout.findIndex((p, k) => p.entry === entry && caret <= p.start + p.text.length &&
+      (isEntryEnd(k) || !p.text.endsWith('\n') || caret < p.start + p.text.length));
     if (slices[entry].length !== before) {
       render(q);
     } else {
-      layout.forEach((p, k) => { if (areas[k].value !== p.text) areas[k].value = p.text; });
+      layout.forEach((p, k) => { if (k === i || plainText(areas[k]) !== p.text) paragraphs(areas[k], p.text, [], isEntryEnd(k)); });
       if (!isVisible(q)) flip.turnToPage(q);
     }
-    focusAt(q, caret - layout[q].start);
+    focusAt(q, Math.max(0, caret - layout[q].start));
   }
 
   /** p 쪽 글 칸의 at 자리에 커서를 둔다. 책을 새로 그린 직후에는 쪽이 아직 안 보여 커서가 안 들어가므로 들어갈 때까지 몇 프레임 다시 한다 */
@@ -304,7 +439,23 @@
     const ta = areas[p];
     ta.focus({ preventScroll: true });
     if (document.activeElement === ta) {
-      ta.setSelectionRange(at, at);
+      // 문단 칸을 차례로 지나며 자리를 찾는다. 문단 사이 줄바꿈 자리면 다음 문단 맨 앞에 둔다
+      const kids = [...ta.childNodes];
+      let rest = at;
+      for (let k = 0; k < kids.length; k += 1) {
+        const block = kids[k];
+        const len = block.textContent.length;
+        if (rest <= len || k === kids.length - 1) {
+          rest = Math.min(rest, len);
+          if (block.nodeType === Node.TEXT_NODE) { window.getSelection().collapse(block, rest); break; }
+          const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+          let node = walker.nextNode();
+          while (node && rest > node.length) { rest -= node.length; node = walker.nextNode(); }
+          window.getSelection().collapse(node || block, node ? rest : 0);
+          break;
+        }
+        rest = Math.max(0, rest - len - ((block.dataset && block.dataset.sep) || '').length);
+      }
       ta.scrollTop = 0;
     } else if (tries > 0) {
       requestAnimationFrame(() => { if (areas[p] === ta) focusAt(p, at, tries - 1); });
@@ -314,7 +465,7 @@
   // ---------- 편집모드 · 새 일기 · 저장 ----------
   /** 글 칸에 보이는 글을 일기 글로 옮긴다 (한글 조합이 막 끝나 아직 쪽을 다시 안 채운 글까지) */
   function syncEntries() {
-    entries = entries.map((_, e) => layout.reduce((all, p, k) => (p.entry === e ? all + areas[k].value : all), ''));
+    entries = entries.map((_, e) => layout.reduce((all, p, k) => (p.entry === e ? all + plainText(areas[k]) : all), ''));
   }
 
   async function save() {
@@ -338,6 +489,7 @@
       return;
     }
     const page = flip.getCurrentPageIndex();
+    editing = false;
     entries = out;
     slices = entries.map(paginate);
     buildLayout();
